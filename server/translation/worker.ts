@@ -150,6 +150,8 @@ export async function processOneItem(opts: WorkerOptions = {}): Promise<"done" |
     targetLanguages: Array.isArray(job.targetLanguages) ? job.targetLanguages : [],
     signal: stop,
     cancel: cancel.signal,
+    kind: job.inputRef,
+    payload: item.originalText,
   });
 
   try {

@@ -58,6 +58,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { otherTranslationLanguages, type TranslationJobStatus } from "@shared/schema";
+import { TranslateEverythingCard } from "@/components/translate-everything-card";
 
 const JOBS_KEY = "/api/translation-jobs";
 const QUEUE_KEY = "/api/translation-jobs/queue/overview";
@@ -407,6 +408,8 @@ export default function AdminTranslationsPage() {
           </Card>
         ))}
       </div>
+
+      <TranslateEverythingCard onQueued={refreshAll} />
 
       {/* ── Start a job ─────────────────────────────────────────────────── */}
       <Card>

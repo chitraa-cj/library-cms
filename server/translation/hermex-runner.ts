@@ -25,6 +25,7 @@ import {
 } from "../../script/lib/hermex-grantha-sync";
 import { hermexEnabled } from "../hermex-translate";
 import { translationConfig } from "./config";
+import { translateContentItem } from "./content-runner";
 
 export interface TranslateMantraInput {
   jobId: string;
@@ -37,6 +38,10 @@ export interface TranslateMantraInput {
   signal?: AbortSignal;
   /** Kills the Hermex request in flight and skips queued ones (item timeout). */
   cancel?: AbortSignal;
+  /** The job's inputRef: "content:site" / "content:sambandha" items are not mantras. */
+  kind?: string | null;
+  /** The item's original_text (a content item's payload). */
+  payload?: string | null;
 }
 
 export interface TranslateMantraResult {
@@ -109,6 +114,16 @@ export class TranslationDisabledError extends Error {
  */
 export async function translateMantra(input: TranslateMantraInput): Promise<TranslateMantraResult> {
   if (!hermexEnabled()) throw new TranslationDisabledError();
+
+  if (input.kind?.startsWith("content:")) {
+    return translateContentItem({
+      kind: input.kind,
+      mantraDocId: input.mantraDocId,
+      mantraLabel: input.mantraLabel,
+      payload: input.payload ?? null,
+      signal: input.signal,
+    });
+  }
 
   const mantra = await fetchMantraFull(input.mantraDocId);
   if (!mantra) {

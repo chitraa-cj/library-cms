@@ -244,6 +244,16 @@ export async function latestJobPerGrantha(): Promise<
   return (result as any).rows ?? result;
 }
 
+/** inputRefs of every job a worker will still pick up (queued / processing). */
+export async function activeJobInputRefs(): Promise<Set<string>> {
+  await ensureTranslationSchema();
+  const result = await db.execute(sql`
+    select distinct input_ref as "inputRef" from cms_translation_jobs
+    where status in ('queued', 'processing') and input_ref is not null`);
+  const rows: Array<{ inputRef: string }> = (result as any).rows ?? result;
+  return new Set(rows.map((r) => r.inputRef));
+}
+
 export interface ListItemsOptions {
   status?: TranslationItemStatus;
   page?: number;

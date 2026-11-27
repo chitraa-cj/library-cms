@@ -1,0 +1,389 @@
+/**
+ * Hermex (Gemini) → translate the Varidhi site's own content into every site language,
+ * BEFORE (and independently of) verse translation:
+ *
+ *   1. ui         UI / navigation strings missing from Varidhi's translations.ts
+ *   2. names      grantha names, authors, ṭīkā names, categories, acharya names/dates,
+ *                 work titles, mutt names/aliases/locations, mutt page labels
+ *   3. hierarchy  section titles (adhyāya / khaṇḍa / pāda … at any depth)
+ *   4. long       grantha introductions, acharya biographies, mutt notes/overview/history
+ *
+ * Output: one JSON per language in Varidhi's client/public/i18n/<code>.json
+ *   { "ui": { "<key>": "…" }, "text": { "<English text>": "…" } }
+ * which Varidhi fetches only for the language a reader picks (lib/site-translations.ts).
+ * Those files are also the checkpoint: a rerun only asks Gemini for what is missing,
+ * so it is safe to stop and restart at any time. Redeploy Varidhi to publish them.
+ *
+ * Usage:
+ *   npm run hermex:site-content                          # everything, all languages
+ *   npm run hermex:site-content -- --phases ui,names     # only some phases
+ *   npm run hermex:site-content -- --langs hi,kn,ta      # only some languages
+ *   npm run hermex:site-content -- --dry-run             # count what is missing, no Gemini
+ *   npm run hermex:site-content -- --headed
+ *   npm run hermex:site-content -- --dry-run --json     # + a machine-readable "@@PLAN {…}" line
+ *
+ * Exits 1 when any batch failed, so the portal's translation queue retries the item.
+ * When the Varidhi checkout has a built dist/public (the EC2 box), every write is copied
+ * there too, so readers get it without a Varidhi rebuild.
+ *
+ * Options: --varidhi <repo dir> (default $VARIDHI_REPO, ../Sacred-Script-Hub, else ../library), --batch-chars 3000,
+ *          --langs-per-prompt 4. Reads Strapi (STRAPI_URL/STRAPI_API_TOKEN) and the
+ *          acharya_profiles table (DATABASE_URL) — read-only. Run big jobs from the Mac,
+ *          not EC2 (Gemini refuses large prompts from the datacenter IP).
+ */
+import "../server/env";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { pool } from "../server/db";
+import { runHermexWithRetry } from "./lib/hermex-grantha-sync";
+
+type Phase = "ui" | "names" | "hierarchy" | "long";
+const PHASES: Phase[] = ["ui", "names", "hierarchy", "long"];
+
+/** Varidhi locale code → language name Gemini is asked for (and answers under). */
+const LANGUAGE_NAMES: Record<string, string> = {
+  hi: "Hindi", sa: "Sanskrit", kn: "Kannada", te: "Telugu", ta: "Tamil", ml: "Malayalam",
+  mr: "Marathi", gu: "Gujarati", bn: "Bengali", pa: "Punjabi", or: "Odia", as: "Assamese",
+  ne: "Nepali", ur: "Urdu", sd: "Sindhi", ks: "Kashmiri", kok: "Konkani", mni: "Manipuri",
+  bho: "Bhojpuri", si: "Sinhala", bo: "Tibetan", my: "Burmese",
+  de: "German", fr: "French", es: "Spanish", pt: "Portuguese", it: "Italian", nl: "Dutch",
+  pl: "Polish", sv: "Swedish", el: "Greek", ru: "Russian", uk: "Ukrainian", tr: "Turkish",
+  az: "Azerbaijani", ku: "Kurdish", fa: "Persian", ar: "Arabic", arz: "Egyptian_Arabic",
+  he: "Hebrew", am: "Amharic", sw: "Swahili", ha: "Hausa", pcm: "Nigerian_Pidgin",
+  zh: "Mandarin", ja: "Japanese", ko: "Korean", th: "Thai", vi: "Vietnamese",
+  id: "Indonesian", ms: "Malay", mn: "Mongolian",
+};
+
+const CONTEXT =
+  "The source is a NUMBERED LIST of separate items from a Vedanta scripture library website " +
+  "(names of texts, people and places, section titles, labels, and descriptive passages). " +
+  "Translate EVERY item. Keep each item's marker line exactly as given ([[1]], [[2]], …) on its own line, " +
+  "followed by that item's translation, in the same order, inside each language block. Never merge, skip or add items. " +
+  "Proper names of texts, acharyas, places and Sanskrit terms: transliterate into the target script " +
+  "(for Latin-script languages keep the original spelling) rather than translating them literally.";
+
+// ─────────────────────────────────────────────────────────────── args
+function parseArgs(argv: string[]) {
+  const val = (flag: string) => {
+    const i = argv.indexOf(flag);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  const list = (flag: string) => val(flag)?.split(",").map((s) => s.trim()).filter(Boolean);
+  const phases = (list("--phases") ?? PHASES) as Phase[];
+  for (const p of phases) if (!PHASES.includes(p)) throw new Error(`Unknown phase "${p}" (use ${PHASES.join(",")})`);
+  const langs = list("--langs") ?? Object.keys(LANGUAGE_NAMES);
+  for (const l of langs) if (!LANGUAGE_NAMES[l]) throw new Error(`Unknown language code "${l}"`);
+  return {
+    phases,
+    langs,
+    varidhi: varidhiDir(val("--varidhi")),
+    dryRun: argv.includes("--dry-run"),
+    json: argv.includes("--json"),
+    headless: argv.includes("--headed") ? false : undefined,
+    batchChars: Number(val("--batch-chars") ?? 3000),
+    langsPerPrompt: Number(val("--langs-per-prompt") ?? 4),
+  };
+}
+
+/** Mac layout: ../Sacred-Script-Hub. EC2 layout: ~/library/{library-cms,library}. */
+function varidhiDir(flag: string | undefined): string {
+  if (flag ?? process.env.VARIDHI_REPO) return path.resolve(flag ?? process.env.VARIDHI_REPO!);
+  const candidates = ["Sacred-Script-Hub", "library"].map((d) => path.join(process.cwd(), "..", d));
+  return candidates.find((d) => fs.existsSync(path.join(d, "client", "src", "lib", "site-translations.ts"))) ?? candidates[0];
+}
+
+// ─────────────────────────────────────────────────────────────── sources
+const clean = (s: unknown): string => (typeof s === "string" ? s.trim() : "");
+
+/** Same flattening Varidhi's server applies to IntroductionToTextEnglish (server/strapi.ts). */
+function richTextToString(blocks: any): string {
+  if (!Array.isArray(blocks)) return "";
+  return blocks.map((b: any) => b?.children?.map((c: any) => c?.text ?? "").join("") || "").join("\n").trim();
+}
+
+async function strapiAll(pathAndQuery: string): Promise<any[]> {
+  const base = (process.env.STRAPI_URL || "").replace(/\/+$/, "");
+  const token = process.env.STRAPI_API_TOKEN || "";
+  if (!base) throw new Error("STRAPI_URL is not set");
+  const out: any[] = [];
+  for (let page = 1; ; page++) {
+    const sep = pathAndQuery.includes("?") ? "&" : "?";
+    const res = await fetch(`${base}${pathAndQuery}${sep}pagination[page]=${page}&pagination[pageSize]=100`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error(`Strapi ${pathAndQuery} → ${res.status} ${(await res.text()).slice(0, 200)}`);
+    const json: any = await res.json();
+    out.push(...(json.data ?? []));
+    if (page >= (json.meta?.pagination?.pageCount ?? 1)) return out;
+  }
+}
+
+type Sources = { ui: Map<string, string>; text: Record<Exclude<Phase, "ui">, Set<string>> };
+
+async function collectSources(varidhi: string): Promise<{ sources: Sources; uiByLocale: Record<string, Record<string, string>>; staticMaps: Record<string, Record<string, string>>[] }> {
+  const lib = (f: string) => import(pathToFileURL(path.join(varidhi, "client", "src", "lib", f)).href);
+  const [{ translations }, content, { MUTT_SECTIONS, MUTT_PAGE_LABELS }, { MUTT_DETAILS }] = await Promise.all([
+    lib("translations.ts"),
+    lib("content-translations.ts"),
+    lib("advaita-mutts.ts"),
+    lib("advaita-mutt-details.ts"),
+  ]);
+
+  const text: Sources["text"] = { names: new Set(), hierarchy: new Set(), long: new Set() };
+  const add = (phase: keyof Sources["text"], s: unknown) => {
+    const t = clean(s);
+    if (t && /\p{L}/u.test(t)) text[phase].add(t);
+  };
+
+  // Grantha names, authors, ṭīkās, categories, introductions.
+  const granthas = await strapiAll(
+    "/api/granthas?fields[0]=GranthaName&fields[1]=BhashyamAuthor&fields[2]=GranthaType&fields[3]=IntroductionToTextEnglish&fields[4]=BhashyamName" +
+      "&populate[teekas][fields][0]=TeekaName&populate[teekas][fields][1]=TeekaAuthor",
+  );
+  for (const g of granthas) {
+    add("names", g.GranthaName);
+    add("names", g.BhashyamAuthor);
+    add("names", g.BhashyamName);
+    add("names", g.GranthaType);
+    for (const t of g.teekas ?? []) {
+      add("names", t.TeekaName);
+      add("names", t.TeekaAuthor);
+    }
+    add("long", richTextToString(g.IntroductionToTextEnglish));
+  }
+
+  // Hierarchy titles at every depth.
+  for (const s of await strapiAll("/api/sections?fields[0]=title")) add("hierarchy", s.title);
+
+  // Acharyas (CMS database, read-only).
+  try {
+    const { rows } = await pool.query(
+      "select name_display, name_iast, dates, category, biography, works_list from acharya_profiles",
+    );
+    for (const a of rows) {
+      add("names", a.name_display || a.name_iast);
+      add("names", a.dates);
+      add("names", a.category);
+      for (const w of a.works_list ?? []) {
+        add("names", w?.title);
+        add("long", w?.remarks);
+      }
+      for (const sec of a.biography ?? []) {
+        add("names", sec?.heading);
+        for (const p of sec?.paragraphs ?? []) add("long", p);
+      }
+    }
+  } finally {
+    await pool.end();
+  }
+
+  // Mutts (static content in Varidhi).
+  for (const label of MUTT_PAGE_LABELS) add("names", label);
+  for (const sec of MUTT_SECTIONS) {
+    add("names", sec.title);
+    add("long", sec.description);
+    for (const m of sec.mutts) {
+      add("names", m.name);
+      add("names", m.aliases);
+      add("names", m.location);
+      add("long", m.note);
+    }
+  }
+  for (const d of Object.values<any>(MUTT_DETAILS)) {
+    add("long", d.overview);
+    add("long", d.history);
+    for (const h of d.highlights ?? []) add("long", h);
+    for (const [k, v] of Object.entries(d.facts ?? {})) add(k === "address" || k === "currentHeadAsOf" ? "names" : "long", v);
+  }
+
+  // A string already in a shorter phase is not translated again later.
+  for (const t of text.names) { text.hierarchy.delete(t); text.long.delete(t); }
+  for (const t of text.hierarchy) text.long.delete(t);
+
+  const staticMaps = [
+    content.bookTitleTranslations, content.bookAuthorTranslations, content.bookCategoryTranslations,
+    content.bookDescriptionTranslations, content.chapterTitleTranslations, content.sectionTitleTranslations,
+    content.verseSectionTitleTranslations,
+  ];
+  return { sources: { ui: new Map(Object.entries(translations.en as Record<string, string>)), text }, uiByLocale: translations, staticMaps };
+}
+
+// ─────────────────────────────────────────────────────────────── output files
+type SiteDict = { ui: Record<string, string>; text: Record<string, string> };
+
+function readDict(file: string): SiteDict {
+  try {
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    return { ui: d.ui ?? {}, text: d.text ?? {} };
+  } catch {
+    return { ui: {}, text: {} };
+  }
+}
+
+function writeDict(files: string[], d: SiteDict): void {
+  const sorted = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b)));
+  const body = JSON.stringify({ ui: sorted(d.ui), text: sorted(d.text) }) + "\n";
+  for (const file of files) {
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, body);
+    fs.renameSync(tmp, file);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────── batching + parsing
+/** Groups items into prompts of at most `maxChars` source characters (a longer item goes alone). */
+function batches(items: string[], maxChars: number): string[][] {
+  const out: string[][] = [];
+  let cur: string[] = [];
+  let size = 0;
+  for (const it of items) {
+    if (cur.length && size + it.length > maxChars) {
+      out.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(it);
+    size += it.length + 8;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+const numbered = (items: string[]) => items.map((t, i) => `[[${i + 1}]]\n${t}`).join("\n\n");
+
+/** "[[n]]" marker lines → item n's translation. Missing or empty items are simply absent. */
+function parseNumbered(answer: string, count: number): Map<number, string> {
+  const out = new Map<number, string>();
+  const marks = [...answer.matchAll(/^[ \t*_]*\[\[(\d+)\]\][ \t*_]*$/gm)];
+  marks.forEach((m, i) => {
+    const n = Number(m[1]);
+    const end = i + 1 < marks.length ? marks[i + 1].index! : answer.length;
+    const body = answer.slice(m.index! + m[0].length, end).trim();
+    if (n >= 1 && n <= count && body && !out.has(n)) out.set(n, body);
+  });
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────────── main
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const outDir = path.join(opts.varidhi, "client", "public", "i18n");
+  if (!fs.existsSync(path.join(opts.varidhi, "client", "src", "lib", "site-translations.ts"))) {
+    throw new Error(`${opts.varidhi} is not a Varidhi (Sacred-Script-Hub) checkout with site-translations.ts — pass --varidhi`);
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  // A built Varidhi serves dist/public; mirror into it so new text is live without a rebuild.
+  const liveDir = fs.existsSync(path.join(opts.varidhi, "dist", "public")) ? path.join(opts.varidhi, "dist", "public", "i18n") : null;
+  if (liveDir) fs.mkdirSync(liveDir, { recursive: true });
+  const plan: { phase: Phase; lang: string; texts: number; chars: number }[] = [];
+  let failures = 0;
+
+  console.log("[site-content] collecting sources (Strapi, acharya_profiles, Varidhi static files)…");
+  const { sources, uiByLocale, staticMaps } = await collectSources(opts.varidhi);
+  console.log(
+    `[site-content] ui keys ${sources.ui.size} · names ${sources.text.names.size} · hierarchy ${sources.text.hierarchy.size} · long ${sources.text.long.size}`,
+  );
+
+  const files = new Map(opts.langs.map((l) => [l, path.join(outDir, `${l}.json`)]));
+  const dicts = new Map(opts.langs.map((l) => [l, readDict(files.get(l)!)]));
+  const hasStatic = (text: string, lang: string) => staticMaps.some((m) => m[text]?.[lang]);
+
+  for (const phase of opts.phases) {
+    // Item = English source text; for "ui", remember which keys each text fills.
+    const keysByText = new Map<string, string[]>();
+    const missing = new Map<string, Set<string>>(); // text → languages still lacking it
+    for (const lang of opts.langs) {
+      const d = dicts.get(lang)!;
+      if (phase === "ui") {
+        const own = uiByLocale[lang] ?? {};
+        for (const [key, en] of sources.ui) {
+          if (own[key] || d.ui[key] || !clean(en)) continue;
+          if (!keysByText.has(en)) keysByText.set(en, []);
+          if (!keysByText.get(en)!.includes(key)) keysByText.get(en)!.push(key);
+          (missing.get(en) ?? missing.set(en, new Set()).get(en)!).add(lang);
+        }
+      } else {
+        for (const t of sources.text[phase]) {
+          if (d.text[t] || hasStatic(t, lang)) continue;
+          (missing.get(t) ?? missing.set(t, new Set()).get(t)!).add(lang);
+        }
+      }
+    }
+    const items = [...missing.keys()];
+    const pairs = [...missing.values()].reduce((n, s) => n + s.size, 0);
+    const chars = items.reduce((n, t) => n + t.length, 0);
+    console.log(`[site-content] phase ${phase}: ${items.length} texts missing in ${pairs} text×language pairs (${chars} source chars)`);
+    for (const lang of opts.langs) {
+      const mine = items.filter((t) => missing.get(t)!.has(lang));
+      if (mine.length) plan.push({ phase, lang, texts: mine.length, chars: mine.reduce((n, t) => n + t.length, 0) });
+    }
+    if (opts.dryRun || items.length === 0) continue;
+
+    const groups = batches(items, opts.batchChars);
+    for (const [bi, group] of groups.entries()) {
+      const langs = opts.langs.filter((l) => group.some((t) => missing.get(t)!.has(l)));
+      const names = langs.map((l) => LANGUAGE_NAMES[l]);
+      const label = `${phase} batch ${bi + 1}/${groups.length} (${group.length} items × ${langs.length} languages)`;
+      console.log(`[site-content] ${label}`);
+      let rows: { language: string; text: string }[] = [];
+      try {
+        const res = await runHermexWithRetry(
+          {
+            sourceText: numbered(group),
+            sourceLanguage: "English",
+            targetLanguages: names,
+            context: CONTEXT,
+            chunkSize: opts.langsPerPrompt,
+            headless: opts.headless,
+            continueOnError: true,
+          },
+          3,
+          5000,
+        );
+        rows = res.translations ?? res.results?.flatMap((r) => r.translations ?? []) ?? [];
+      } catch (e) {
+        console.error(`[site-content] ${label} failed — skipped, a rerun retries it: ${e instanceof Error ? e.message.slice(0, 200) : e}`);
+        failures++;
+        continue;
+      }
+
+      for (const lang of langs) {
+        const row = rows.find((r) => r.language?.toLowerCase() === LANGUAGE_NAMES[lang].toLowerCase());
+        if (!row?.text) {
+          console.warn(`[site-content]   ${lang}: no answer`);
+          failures++;
+          continue;
+        }
+        const parsed = parseNumbered(row.text, group.length);
+        const d = dicts.get(lang)!;
+        const wanted = group.filter((t) => missing.get(t)!.has(lang)).length;
+        let got = 0;
+        group.forEach((t, i) => {
+          const tr = parsed.get(i + 1);
+          if (!tr || !missing.get(t)!.has(lang)) return;
+          if (phase === "ui") for (const key of keysByText.get(t)!) d.ui[key] = tr;
+          else d.text[t] = tr;
+          got++;
+        });
+        if (got < wanted) {
+          console.warn(`[site-content]   ${lang}: ${got}/${wanted} items parsed — a rerun retries the rest`);
+          failures++;
+        }
+        writeDict(liveDir ? [files.get(lang)!, path.join(liveDir, `${lang}.json`)] : [files.get(lang)!], d);
+      }
+    }
+  }
+  if (opts.json) console.log(`@@PLAN ${JSON.stringify(plan)}`);
+  if (opts.dryRun) return;
+  console.log(`[site-content] done → ${outDir}${liveDir ? ` (+ live ${liveDir})` : ". Commit the files and redeploy Varidhi to publish them"}.`);
+  if (failures) {
+    console.error(`[site-content] ${failures} batch/language result(s) incomplete — rerun to retry them.`);
+    process.exitCode = 1;
+  }
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

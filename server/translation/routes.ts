@@ -18,8 +18,19 @@ import {
   resolveGranthaByName,
 } from "../../script/lib/hermex-grantha-sync";
 import { hermexEnabled } from "../hermex-translate";
+import { strapiRequest } from "../strapi";
 import { translationConfig } from "./config";
 import {
+  contentPlan,
+  SAMBANDHA_REF,
+  SITE_PHASES,
+  SITE_REF,
+  sitePayload,
+  type SambandhaPlanRow,
+  type SitePlanRow,
+} from "./content-runner";
+import {
+  activeJobInputRefs,
   cancelTranslationJob,
   countItemsByStatus,
   createTranslationJob,
@@ -253,6 +264,159 @@ router.get("/granthas/status", async (_req, res) => {
     res.json({ granthas: await latestJobPerGrantha() });
   } catch (err: any) {
     fail(res, 500, err?.message || "Could not read grantha translation status.");
+  }
+});
+
+// ─────────────────────────────────────────── "translate everything missing"
+// A read-only scan of what is still untranslated, then one click queues all of it:
+// site content and the Sambandha Bhashyam first (they are queued first, so the worker
+// takes them first), then a verse job per grantha. Anything already translated is
+// left out of the plan; verse items check their own mantra and finish without Gemini
+// when nothing is missing.
+
+type Plan = { site: SitePlanRow[]; sambandha: SambandhaPlanRow[]; checkedAt: number };
+let cachedPlan: Plan | null = null;
+let planInFlight: Promise<Plan> | null = null;
+const PLAN_TTL_MS = 10 * 60 * 1000;
+
+function getPlan(fresh: boolean): Promise<Plan> {
+  if (!fresh && cachedPlan && Date.now() - cachedPlan.checkedAt < PLAN_TTL_MS) return Promise.resolve(cachedPlan);
+  planInFlight ??= contentPlan()
+    .then((p) => (cachedPlan = { ...p, checkedAt: Date.now() }))
+    .finally(() => {
+      planInFlight = null;
+    });
+  return planInFlight;
+}
+
+async function listAllGranthas(): Promise<Array<{ documentId: string; GranthaName: string }>> {
+  const out: Array<{ documentId: string; GranthaName: string }> = [];
+  for (let page = 1; ; page++) {
+    const res = await strapiRequest(`/api/granthas?fields[0]=GranthaName&pagination[page]=${page}&pagination[pageSize]=100`);
+    out.push(...(res?.data ?? []));
+    if (page >= (res?.meta?.pagination?.pageCount ?? 1)) return out;
+  }
+}
+
+const versesRef = (docId: string) => `strapi:grantha/${docId}`;
+
+/** Background verse queueing (one Strapi mantra listing per grantha takes minutes in all). */
+let versesQueueing: { total: number; done: number; queued: number; errors: string[] } | null = null;
+
+async function queueVerseJobs(createdBy: string | null, granthas: Array<{ documentId: string; GranthaName: string }>) {
+  versesQueueing = { total: granthas.length, done: 0, queued: 0, errors: [] };
+  for (const g of granthas) {
+    try {
+      const mantras = await listMantrasForGrantha(g.documentId);
+      if (mantras.length > 0 && mantras.length <= translationConfig.maxItemsPerJob) {
+        await createTranslationJob({
+          createdBy,
+          granthaDocId: g.documentId,
+          granthaName: g.GranthaName,
+          targetLanguages: [],
+          inputRef: versesRef(g.documentId),
+          items: mantras.map((m) => ({ mantraDocId: m.documentId, mantraLabel: m.label })),
+        });
+        versesQueueing.queued++;
+      }
+    } catch (err: any) {
+      versesQueueing.errors.push(`${g.GranthaName}: ${err?.message ?? err}`.slice(0, 300));
+    }
+    versesQueueing.done++;
+  }
+}
+
+async function everythingView(fresh: boolean) {
+  const [plan, active, granthas] = await Promise.all([getPlan(fresh), activeJobInputRefs(), listAllGranthas()]);
+  return {
+    checked_at: new Date(plan.checkedAt).toISOString(),
+    site: {
+      already_queued: active.has(SITE_REF),
+      items: plan.site.length,
+      texts: plan.site.reduce((n, r) => n + r.texts, 0),
+      languages: new Set(plan.site.map((r) => r.lang)).size,
+      by_phase: SITE_PHASES.map((phase) => {
+        const rows = plan.site.filter((r) => r.phase === phase);
+        return { phase, languages: rows.length, texts: rows.reduce((n, r) => n + r.texts, 0) };
+      }),
+    },
+    sambandha: {
+      already_queued: active.has(SAMBANDHA_REF),
+      granthas: plan.sambandha.map((r) => ({ name: r.name, missing: r.missing.length, needs_english: r.needsEnglish, chars: r.chars })),
+    },
+    verses: {
+      granthas: granthas.length,
+      already_queued: granthas.filter((g) => active.has(versesRef(g.documentId))).length,
+      queueing: versesQueueing && versesQueueing.done < versesQueueing.total ? versesQueueing : null,
+      last_errors: versesQueueing?.errors.slice(-5) ?? [],
+    },
+    worker_enabled: hermexEnabled(),
+  };
+}
+
+router.get("/everything/plan", async (req, res) => {
+  try {
+    res.json(await everythingView(req.query.fresh === "1"));
+  } catch (err: any) {
+    fail(res, 500, err?.message || "Could not work out what is missing.");
+  }
+});
+
+router.post("/everything", async (req: any, res) => {
+  const parsed = z
+    .object({ site: z.boolean().default(true), sambandha: z.boolean().default(true), verses: z.boolean().default(false) })
+    .safeParse(req.body ?? {});
+  if (!parsed.success) return fail(res, 400, parsed.error.issues[0]?.message || "Invalid request body.");
+  const want = parsed.data;
+  try {
+    await ensureTranslationSchema();
+    const [plan, active] = await Promise.all([getPlan(false), activeJobInputRefs()]);
+    const createdBy = req.user?.id ?? null;
+    const queued: string[] = [];
+
+    if (want.site && plan.site.length > 0 && !active.has(SITE_REF)) {
+      // Short phases first (all languages), then the long texts — names show up soonest.
+      const rows = [...plan.site].sort((a, b) => SITE_PHASES.indexOf(a.phase) - SITE_PHASES.indexOf(b.phase));
+      await createTranslationJob({
+        createdBy,
+        granthaDocId: null,
+        granthaName: "Site content (names, hierarchy, introductions, acharyas, mutts, UI)",
+        targetLanguages: [],
+        inputRef: SITE_REF,
+        items: rows.map((r) => ({ mantraDocId: null, mantraLabel: `${r.phase} · ${r.lang} (${r.texts} texts)`, originalText: sitePayload(r) })),
+      });
+      queued.push(`site content (${rows.length} items)`);
+    }
+
+    if (want.sambandha && plan.sambandha.length > 0 && !active.has(SAMBANDHA_REF)) {
+      // Shortest first, so most granthas are done before the 58K-char ones start.
+      const rows = [...plan.sambandha].sort((a, b) => a.chars - b.chars);
+      await createTranslationJob({
+        createdBy,
+        granthaDocId: null,
+        granthaName: "Sambandha Bhashyam (all granthas)",
+        targetLanguages: [],
+        inputRef: SAMBANDHA_REF,
+        items: rows.map((r) => ({ mantraDocId: r.docId, mantraLabel: `${r.name} (${r.missing.length} languages)` })),
+      });
+      queued.push(`Sambandha Bhashyam (${rows.length} granthas)`);
+    }
+
+    if (want.verses) {
+      if (versesQueueing && versesQueueing.done < versesQueueing.total) {
+        queued.push("verses: already being queued");
+      } else {
+        const granthas = (await listAllGranthas()).filter((g) => !active.has(versesRef(g.documentId)));
+        void queueVerseJobs(createdBy, granthas).catch((err) => console.error("[translation] verse queueing failed:", err));
+        queued.push(`verses for ${granthas.length} granthas (queueing in the background)`);
+      }
+    }
+
+    // The plan is now stale: those items are queued, the next check must rescan.
+    cachedPlan = null;
+    res.status(201).json({ queued, worker_enabled: hermexEnabled() });
+  } catch (err: any) {
+    fail(res, 500, err?.message || "Could not queue the translations.");
   }
 });
 

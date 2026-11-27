@@ -19,7 +19,7 @@ import { repoRoot } from "../hermex/config";
 export const SITE_REF = "content:site";
 export const SAMBANDHA_REF = "content:sambandha";
 
-export const SITE_PHASES = ["ui", "names", "hierarchy", "long"] as const;
+export const SITE_PHASES = ["ui", "static", "names", "hierarchy", "long"] as const;
 export type SitePhase = (typeof SITE_PHASES)[number];
 
 export interface SitePlanRow {
@@ -117,9 +117,16 @@ export function runContentScript(
   });
 }
 
+/** The useful part of a failed run: the error line(s), not the stack trace under them. */
+function failureText(r: ScriptResult): string {
+  const lines = r.tail.filter((l) => !/^\s+at /.test(l) && !/^\s*[{}]\s*$/.test(l) && !/^\s*\^\s*$/.test(l));
+  const errors = lines.filter((l) => /error|failed|cannot|not /i.test(l));
+  return (errors.length ? errors : lines).slice(-3).join(" | ") || `exit ${r.code}`;
+}
+
 function planOrThrow<T>(r: ScriptResult, what: string): T {
   if (r.code !== 0 || !Array.isArray(r.plan)) {
-    throw new Error(`Could not work out what ${what} is missing: ${r.tail.slice(-5).join(" | ") || `exit ${r.code}`}`);
+    throw new Error(`Could not work out what ${what} is missing: ${failureText(r)}`);
   }
   return r.plan as T;
 }
@@ -169,6 +176,6 @@ export async function translateContentItem(input: ContentItemInput): Promise<{ o
   const r = await runContentScript(which, args, { signal: input.signal });
   const summary = r.tail.slice(-8).join("\n");
   if (input.signal?.aborted) throw new Error(`${input.mantraLabel}: stopped.`);
-  if (r.code !== 0) throw new Error(`${input.mantraLabel}: ${r.tail.slice(-4).join(" | ") || `exit ${r.code}`}`);
+  if (r.code !== 0) throw new Error(`${input.mantraLabel}: ${failureText(r)}`);
   return { ok: 1, failed: 0, units: 1, summary };
 }

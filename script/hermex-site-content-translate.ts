@@ -3,6 +3,9 @@
  * BEFORE (and independently of) verse translation:
  *
  *   1. ui         UI / navigation strings missing from Varidhi's translations.ts
+ *   1b. static    hard-coded English in Varidhi's components (home page, book landing
+ *                 pages, breadcrumbs, sidebar …), extracted from the source; Varidhi swaps
+ *                 it on screen (useDomTranslation in lib/site-translations.ts)
  *   2. names      grantha names, authors, ṭīkā names, categories, acharya names/dates,
  *                 work titles, mutt names/aliases/locations, mutt page labels
  *   3. hierarchy  section titles (adhyāya / khaṇḍa / pāda … at any depth)
@@ -35,11 +38,12 @@ import "../server/env";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import ts from "typescript";
 import { pool } from "../server/db";
 import { runHermexWithRetry } from "./lib/hermex-grantha-sync";
 
-type Phase = "ui" | "names" | "hierarchy" | "long";
-const PHASES: Phase[] = ["ui", "names", "hierarchy", "long"];
+type Phase = "ui" | "static" | "names" | "hierarchy" | "long";
+const PHASES: Phase[] = ["ui", "static", "names", "hierarchy", "long"];
 
 /** Varidhi locale code → language name Gemini is asked for (and answers under). */
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -130,7 +134,7 @@ async function collectSources(varidhi: string): Promise<{ sources: Sources; uiBy
     lib("advaita-mutt-details.ts"),
   ]);
 
-  const text: Sources["text"] = { names: new Set(), hierarchy: new Set(), long: new Set() };
+  const text: Sources["text"] = { static: extractStaticStrings(varidhi), names: new Set(), hierarchy: new Set(), long: new Set() };
   const add = (phase: keyof Sources["text"], s: unknown) => {
     const t = clean(s);
     if (t && /\p{L}/u.test(t)) text[phase].add(t);
@@ -197,7 +201,8 @@ async function collectSources(varidhi: string): Promise<{ sources: Sources; uiBy
     for (const [k, v] of Object.entries(d.facts ?? {})) add(k === "address" || k === "currentHeadAsOf" ? "names" : "long", v);
   }
 
-  // A string already in a shorter phase is not translated again later.
+  // A string already in an earlier phase is not translated again later.
+  for (const t of text.static) { text.names.delete(t); text.hierarchy.delete(t); text.long.delete(t); }
   for (const t of text.names) { text.hierarchy.delete(t); text.long.delete(t); }
   for (const t of text.hierarchy) text.long.delete(t);
 
@@ -207,6 +212,73 @@ async function collectSources(varidhi: string): Promise<{ sources: Sources; uiBy
     content.verseSectionTitleTranslations,
   ];
   return { sources: { ui: new Map(Object.entries(translations.en as Record<string, string>)), text }, uiByLocale: translations, staticMaps };
+}
+
+// ─────────────────────────────────────────────────────────────── static strings
+/**
+ * Visible English hard-coded in Varidhi's client source: JSX text, string children,
+ * placeholder/title/aria-label/alt attributes, and display strings inside data objects
+ * (landing pages, catalog, mutts). Keys are whitespace-collapsed, exactly as the on-screen
+ * swap looks them up. Heuristics drop class names, ids, URLs and code-ish strings.
+ */
+const NON_DISPLAY_PROPS = new Set([
+  "className", "id", "key", "href", "src", "path", "slug", "icon", "color", "variant", "type", "url", "testId",
+  "data-testid", "to", "value", "lang", "code", "locale", "bookId", "categoryId", "subCategoryId", "labelKey",
+  "devanagariTitle", "sanskrit", "iast", "devanagari", "font", "bg", "gradient", "accent", "image", "img", "route",
+  "name", "aliases", "keywords", "searchTerms", "style", "border", "width", "height",
+]);
+const DISPLAY_ATTRS = new Set(["placeholder", "title", "aria-label", "alt", "label", "description"]);
+
+function extractStaticStrings(varidhi: string): Set<string> {
+  const root = path.join(varidhi, "client", "src");
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (e.name !== "ui") walk(p); // shadcn primitives: no copy of ours
+      } else if (/\.tsx?$/.test(e.name) && !/translations|\.test\./.test(e.name)) files.push(p);
+    }
+  };
+  walk(root);
+
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  const cssLike = (s: string) => {
+    const toks = s.split(" ");
+    return toks.filter((t) => /^[!a-z0-9:\-\/\[\]\.%#()_]+$/.test(t) && /[-:]/.test(t)).length >= Math.max(1, toks.length / 2);
+  };
+  const display = (raw: string, fromJsxText: boolean) => {
+    const s = norm(raw);
+    if (s.length < 2 || s.length > 4000 || !/[A-Za-z]{2}/.test(s)) return false;
+    if (/[\u0900-\u097F]/.test(s) || /^(https?:|\/|#|data:|@)/.test(s) || /^[A-Z_0-9]+$/.test(s)) return false;
+    if (cssLike(s) || /\d(px|rem|em|ms)\b/.test(s)) return false;
+    // A lone lowercase word is a key/identifier; lowercase-only phrases outside JSX are search aliases.
+    if (!/\s/.test(s) && !/^[A-Z]/.test(s)) return false;
+    if (!fromJsxText && !/[A-Z]/.test(s)) return false;
+    return true;
+  };
+
+  const out = new Set<string>();
+  for (const f of files) {
+    const src = ts.createSourceFile(f, fs.readFileSync(f, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (n: ts.Node) => {
+      if (ts.isJsxText(n)) {
+        if (display(n.text, true)) out.add(norm(n.text));
+      } else if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+        const p = n.parent;
+        let take = false;
+        if (ts.isJsxAttribute(p)) take = DISPLAY_ATTRS.has(p.name.getText());
+        else if (ts.isJsxExpression(p)) take = !ts.isJsxAttribute(p.parent);
+        else if (ts.isPropertyAssignment(p) && p.initializer === n) take = !NON_DISPLAY_PROPS.has(p.name.getText().replace(/["']/g, ""));
+        else if (ts.isArrayLiteralExpression(p)) take = /\s/.test(n.text);
+        else if (ts.isConditionalExpression(p) || ts.isBinaryExpression(p)) take = /\s/.test(n.text) && /^[A-Z]/.test(n.text);
+        if (take && display(n.text, false)) out.add(norm(n.text));
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(src);
+  }
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────── output files
@@ -282,12 +354,19 @@ async function main() {
   console.log("[site-content] collecting sources (Strapi, acharya_profiles, Varidhi static files)…");
   const { sources, uiByLocale, staticMaps } = await collectSources(opts.varidhi);
   console.log(
-    `[site-content] ui keys ${sources.ui.size} · names ${sources.text.names.size} · hierarchy ${sources.text.hierarchy.size} · long ${sources.text.long.size}`,
+    `[site-content] ui keys ${sources.ui.size} · static ${sources.text.static.size} · names ${sources.text.names.size} · hierarchy ${sources.text.hierarchy.size} · long ${sources.text.long.size}`,
   );
 
   const files = new Map(opts.langs.map((l) => [l, path.join(outDir, `${l}.json`)]));
   const dicts = new Map(opts.langs.map((l) => [l, readDict(files.get(l)!)]));
   const hasStatic = (text: string, lang: string) => staticMaps.some((m) => m[text]?.[lang]);
+
+  const uiKeysByEnglish = new Map<string, string[]>();
+  for (const [key, en] of sources.ui) {
+    const k = clean(en).replace(/\s+/g, " ");
+    if (k) uiKeysByEnglish.set(k, [...(uiKeysByEnglish.get(k) ?? []), key]);
+  }
+  const reused = new Set<string>();
 
   for (const phase of opts.phases) {
     // Item = English source text; for "ui", remember which keys each text fills.
@@ -306,9 +385,20 @@ async function main() {
       } else {
         for (const t of sources.text[phase]) {
           if (d.text[t] || hasStatic(t, lang)) continue;
+          // Same English as a hand-translated UI string → reuse that translation, no Gemini.
+          const known = phase === "static" ? (uiKeysByEnglish.get(t) ?? []).map((k) => uiByLocale[lang]?.[k]).find(Boolean) : undefined;
+          if (known) {
+            d.text[t] = known;
+            reused.add(lang);
+            continue;
+          }
           (missing.get(t) ?? missing.set(t, new Set()).get(t)!).add(lang);
         }
       }
+    }
+    if (reused.size && !opts.dryRun) {
+      for (const lang of reused) writeDict(liveDir ? [files.get(lang)!, path.join(liveDir, `${lang}.json`)] : [files.get(lang)!], dicts.get(lang)!);
+      reused.clear();
     }
     const items = [...missing.keys()];
     const pairs = [...missing.values()].reduce((n, s) => n + s.size, 0);

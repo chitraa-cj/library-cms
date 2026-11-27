@@ -39,6 +39,7 @@ type PlanView = {
 
 const PHASE_LABEL: Record<string, string> = {
   ui: "UI labels",
+  static: "Page text (home, landing pages, breadcrumbs, sidebar)",
   names: "Names",
   hierarchy: "Chapter / section titles",
   long: "Introductions, bios, mutt texts",

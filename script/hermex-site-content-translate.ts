@@ -11,11 +11,12 @@
  *   3. hierarchy  section titles (adhyāya / khaṇḍa / pāda … at any depth)
  *   4. long       grantha introductions, acharya biographies, mutt notes/overview/history
  *
- * Output: one JSON per language in Varidhi's client/public/i18n/<code>.json
- *   { "ui": { "<key>": "…" }, "text": { "<English text>": "…" } }
- * which Varidhi fetches only for the language a reader picks (lib/site-translations.ts).
- * Those files are also the checkpoint: a rerun only asks Gemini for what is missing,
- * so it is safe to stop and restart at any time. Redeploy Varidhi to publish them.
+ * Output: the `site_translations` table in the CMS database (ekatmadham), one row per
+ * (locale, kind "ui"|"text", English source). Varidhi's server reads it (GET
+ * /i18n/<code>.json → { ui: {key: …}, text: {English: …} }) only for the language a reader
+ * picks, so a translation is live as soon as its row is written — no Varidhi deploy.
+ * The table is also the checkpoint: a rerun only asks Gemini for what is missing, so it
+ * is safe to stop and restart at any time, from the Mac or the server alike.
  *
  * Usage:
  *   npm run hermex:site-content                          # everything, all languages
@@ -26,8 +27,7 @@
  *   npm run hermex:site-content -- --dry-run --json     # + a machine-readable "@@PLAN {…}" line
  *
  * Exits 1 when any batch failed, so the portal's translation queue retries the item.
- * When the Varidhi checkout has a built dist/public (the EC2 box), every write is copied
- * there too, so readers get it without a Varidhi rebuild.
+ * A Varidhi checkout is still read for its source strings (UI keys, mutts, page text).
  *
  * Options: --varidhi <repo dir> (default $VARIDHI_REPO, ../Sacred-Script-Hub, else ../library), --batch-chars 3000,
  *          --langs-per-prompt 4. Reads Strapi (STRAPI_URL/STRAPI_API_TOKEN) and the
@@ -94,7 +94,7 @@ function parseArgs(argv: string[]) {
 function varidhiDir(flag: string | undefined): string {
   if (flag ?? process.env.VARIDHI_REPO) return path.resolve(flag ?? process.env.VARIDHI_REPO!);
   const candidates = ["Sacred-Script-Hub", "library"].map((d) => path.join(process.cwd(), "..", d));
-  return candidates.find((d) => fs.existsSync(path.join(d, "client", "src", "lib", "site-translations.ts"))) ?? candidates[0];
+  return candidates.find((d) => fs.existsSync(path.join(d, "client", "src", "lib", "translations.ts"))) ?? candidates[0];
 }
 
 // ─────────────────────────────────────────────────────────────── sources
@@ -127,7 +127,7 @@ type Sources = { ui: Map<string, string>; text: Record<Exclude<Phase, "ui">, Set
 
 async function collectSources(varidhi: string): Promise<{ sources: Sources; uiByLocale: Record<string, Record<string, string>>; staticMaps: Record<string, Record<string, string>>[] }> {
   const lib = (f: string) => import(pathToFileURL(path.join(varidhi, "client", "src", "lib", f)).href);
-  const [{ translations }, content, { MUTT_SECTIONS, MUTT_PAGE_LABELS }, { MUTT_DETAILS }] = await Promise.all([
+  const [{ translations }, content, { MUTT_SECTIONS, MUTT_PAGE_LABELS = [] }, { MUTT_DETAILS }] = await Promise.all([
     lib("translations.ts"),
     lib("content-translations.ts"),
     lib("advaita-mutts.ts"),
@@ -161,7 +161,7 @@ async function collectSources(varidhi: string): Promise<{ sources: Sources; uiBy
   for (const s of await strapiAll("/api/sections?fields[0]=title")) add("hierarchy", s.title);
 
   // Acharyas (CMS database, read-only).
-  try {
+  {
     const { rows } = await pool.query(
       "select name_display, name_iast, dates, category, biography, works_list from acharya_profiles",
     );
@@ -178,8 +178,6 @@ async function collectSources(varidhi: string): Promise<{ sources: Sources; uiBy
         for (const p of sec?.paragraphs ?? []) add("long", p);
       }
     }
-  } finally {
-    await pool.end();
   }
 
   // Mutts (static content in Varidhi).
@@ -281,25 +279,40 @@ function extractStaticStrings(varidhi: string): Set<string> {
   return out;
 }
 
-// ─────────────────────────────────────────────────────────────── output files
+// ─────────────────────────────────────────────────────────────── output (ekatmadham)
 type SiteDict = { ui: Record<string, string>; text: Record<string, string> };
+type Kind = keyof SiteDict;
+type Row = { kind: Kind; source: string; translation: string };
 
-function readDict(file: string): SiteDict {
-  try {
-    const d = JSON.parse(fs.readFileSync(file, "utf8"));
-    return { ui: d.ui ?? {}, text: d.text ?? {} };
-  } catch {
-    return { ui: {}, text: {} };
-  }
+async function ensureTable(): Promise<void> {
+  await pool.query(`
+    create table if not exists site_translations (
+      locale text not null,
+      kind text not null check (kind in ('ui', 'text')),
+      source text not null,
+      translation text not null,
+      updated_at timestamptz not null default now(),
+      primary key (locale, kind, source)
+    )`);
 }
 
-function writeDict(files: string[], d: SiteDict): void {
-  const sorted = (o: Record<string, string>) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => a.localeCompare(b)));
-  const body = JSON.stringify({ ui: sorted(d.ui), text: sorted(d.text) }) + "\n";
-  for (const file of files) {
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, body);
-    fs.renameSync(tmp, file);
+async function readDicts(langs: string[]): Promise<Map<string, SiteDict>> {
+  const dicts = new Map(langs.map((l) => [l, { ui: {}, text: {} } as SiteDict]));
+  const { rows } = await pool.query("select locale, kind, source, translation from site_translations where locale = any($1)", [langs]);
+  for (const r of rows) dicts.get(r.locale)![r.kind as Kind][r.source] = r.translation;
+  return dicts;
+}
+
+/** Upsert; re-translating a source replaces its row. */
+async function writeRows(lang: string, rows: Row[]): Promise<void> {
+  for (let i = 0; i < rows.length; i += 500) {
+    const slice = rows.slice(i, i + 500);
+    await pool.query(
+      `insert into site_translations (locale, kind, source, translation)
+       select $1, k, s, t from unnest($2::text[], $3::text[], $4::text[]) as u(k, s, t)
+       on conflict (locale, kind, source) do update set translation = excluded.translation, updated_at = now()`,
+      [lang, slice.map((r) => r.kind), slice.map((r) => r.source), slice.map((r) => r.translation)],
+    );
   }
 }
 
@@ -340,14 +353,10 @@ function parseNumbered(answer: string, count: number): Map<number, string> {
 // ─────────────────────────────────────────────────────────────── main
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const outDir = path.join(opts.varidhi, "client", "public", "i18n");
-  if (!fs.existsSync(path.join(opts.varidhi, "client", "src", "lib", "site-translations.ts"))) {
-    throw new Error(`${opts.varidhi} is not a Varidhi (Sacred-Script-Hub) checkout with site-translations.ts — pass --varidhi`);
+  if (!fs.existsSync(path.join(opts.varidhi, "client", "src", "lib", "translations.ts"))) {
+    throw new Error(`${opts.varidhi} is not a Varidhi (Sacred-Script-Hub) checkout — set VARIDHI_REPO or pass --varidhi`);
   }
-  fs.mkdirSync(outDir, { recursive: true });
-  // A built Varidhi serves dist/public; mirror into it so new text is live without a rebuild.
-  const liveDir = fs.existsSync(path.join(opts.varidhi, "dist", "public")) ? path.join(opts.varidhi, "dist", "public", "i18n") : null;
-  if (liveDir) fs.mkdirSync(liveDir, { recursive: true });
+  await ensureTable();
   const plan: { phase: Phase; lang: string; texts: number; chars: number }[] = [];
   let failures = 0;
 
@@ -357,8 +366,7 @@ async function main() {
     `[site-content] ui keys ${sources.ui.size} · static ${sources.text.static.size} · names ${sources.text.names.size} · hierarchy ${sources.text.hierarchy.size} · long ${sources.text.long.size}`,
   );
 
-  const files = new Map(opts.langs.map((l) => [l, path.join(outDir, `${l}.json`)]));
-  const dicts = new Map(opts.langs.map((l) => [l, readDict(files.get(l)!)]));
+  const dicts = await readDicts(opts.langs);
   const hasStatic = (text: string, lang: string) => staticMaps.some((m) => m[text]?.[lang]);
 
   const uiKeysByEnglish = new Map<string, string[]>();
@@ -366,7 +374,7 @@ async function main() {
     const k = clean(en).replace(/\s+/g, " ");
     if (k) uiKeysByEnglish.set(k, [...(uiKeysByEnglish.get(k) ?? []), key]);
   }
-  const reused = new Set<string>();
+  const reused = new Map<string, Row[]>();
 
   for (const phase of opts.phases) {
     // Item = English source text; for "ui", remember which keys each text fills.
@@ -389,17 +397,15 @@ async function main() {
           const known = phase === "static" ? (uiKeysByEnglish.get(t) ?? []).map((k) => uiByLocale[lang]?.[k]).find(Boolean) : undefined;
           if (known) {
             d.text[t] = known;
-            reused.add(lang);
+            (reused.get(lang) ?? reused.set(lang, []).get(lang)!).push({ kind: "text", source: t, translation: known });
             continue;
           }
           (missing.get(t) ?? missing.set(t, new Set()).get(t)!).add(lang);
         }
       }
     }
-    if (reused.size && !opts.dryRun) {
-      for (const lang of reused) writeDict(liveDir ? [files.get(lang)!, path.join(liveDir, `${lang}.json`)] : [files.get(lang)!], dicts.get(lang)!);
-      reused.clear();
-    }
+    if (!opts.dryRun) for (const [lang, rows] of reused) await writeRows(lang, rows);
+    reused.clear();
     const items = [...missing.keys()];
     const pairs = [...missing.values()].reduce((n, s) => n + s.size, 0);
     const chars = items.reduce((n, t) => n + t.length, 0);
@@ -449,24 +455,33 @@ async function main() {
         const d = dicts.get(lang)!;
         const wanted = group.filter((t) => missing.get(t)!.has(lang)).length;
         let got = 0;
+        const out: Row[] = [];
         group.forEach((t, i) => {
           const tr = parsed.get(i + 1);
           if (!tr || !missing.get(t)!.has(lang)) return;
-          if (phase === "ui") for (const key of keysByText.get(t)!) d.ui[key] = tr;
-          else d.text[t] = tr;
+          if (phase === "ui") {
+            for (const key of keysByText.get(t)!) {
+              d.ui[key] = tr;
+              out.push({ kind: "ui", source: key, translation: tr });
+            }
+          } else {
+            d.text[t] = tr;
+            out.push({ kind: "text", source: t, translation: tr });
+          }
           got++;
         });
         if (got < wanted) {
           console.warn(`[site-content]   ${lang}: ${got}/${wanted} items parsed — a rerun retries the rest`);
           failures++;
         }
-        writeDict(liveDir ? [files.get(lang)!, path.join(liveDir, `${lang}.json`)] : [files.get(lang)!], d);
+        await writeRows(lang, out);
       }
     }
   }
+  await pool.end();
   if (opts.json) console.log(`@@PLAN ${JSON.stringify(plan)}`);
   if (opts.dryRun) return;
-  console.log(`[site-content] done → ${outDir}${liveDir ? ` (+ live ${liveDir})` : ". Commit the files and redeploy Varidhi to publish them"}.`);
+  console.log("[site-content] done → site_translations (live on Varidhi immediately).");
   if (failures) {
     console.error(`[site-content] ${failures} batch/language result(s) incomplete — rerun to retry them.`);
     process.exitCode = 1;

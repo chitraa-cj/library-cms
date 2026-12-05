@@ -34,9 +34,91 @@ _DISMISS_BUTTON_LABELS = ("dismiss", "no thanks", "not now", "maybe later")
 _ASCII_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
 
+# Gemini serves two different pages, chosen per account:
+# - the "legacy" Angular page hermex was written for: <rich-textarea>, <model-response>,
+#   a send/stop button inside [data-node-type="input-area"];
+# - a Lexical-based page (seen on the EC2 translation account from 2026-12, model picker
+#   "Hydrogen"): input div[data-test-id="prompt-input"], [data-test-id="send-button"] only
+#   while the box has text, [data-test-id="stop-button"] while generating, replies in
+#   section[data-test-id="model-response"]. None of the legacy elements exist there, so
+#   hermex's open_url() timed out waiting for <rich-textarea> on every launch (a bare
+#   "Message: " TimeoutException) and nothing was ever sent.
+# Every selector below matches either page; _install_gemini_ui_compat() teaches the
+# hermex Gemini class the same.
+_COMPOSER_CSS = 'rich-textarea, [data-test-id="prompt-input"]'
+_RESPONSE_CSS = 'model-response, [data-test-id="model-response"]'
+_STOP_CSS = '[data-node-type="input-area"] [aria-label="Stop response"], [data-test-id="stop-button"]'
+_NEW_UI_INPUT_CSS = '[data-test-id="prompt-input"]'
+
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def _composer_input(box: Any) -> Any:
+    """The element to type into, given the composer matched by _COMPOSER_CSS: the <p>
+    inside <rich-textarea> on the legacy page, the contenteditable itself on the Lexical page."""
+    from selenium.webdriver.common.by import By
+
+    if (box.tag_name or "").lower() == "rich-textarea":
+        return box.find_element(By.TAG_NAME, "p")
+    return box
+
+
+def _install_gemini_ui_compat() -> None:
+    """Make hermex's Gemini class work on the Lexical page too (see _COMPOSER_CSS).
+
+    Patches the class, not the installed package, so a hermex reinstall cannot undo it.
+    On the legacy page every patched method defers to hermex's own implementation."""
+    from hermex import Gemini
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    if getattr(Gemini, "_ui_compat_installed", False):
+        return
+    # getattr: the launch tests stand a bare class in for hermex.Gemini.
+    legacy_get_state = getattr(Gemini, "get_state", None)
+    legacy_get_last_response = getattr(Gemini, "get_last_response", None)
+
+    def wait_for_page_load(self: Any, timeout: float = 30) -> None:
+        WebDriverWait(self.driver, timeout).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, _COMPOSER_CSS))
+        )
+
+    def get_state(self: Any) -> Any:
+        from hermex.models import State
+
+        d = self.driver
+        if not d.find_elements(By.CSS_SELECTOR, _NEW_UI_INPUT_CSS):
+            return legacy_get_state(self)
+        if d.find_elements(By.CSS_SELECTOR, '[data-test-id="stop-button"]'):
+            return State.GENERATING
+        send = d.find_elements(By.CSS_SELECTOR, '[data-test-id="send-button"]')
+        if not send:
+            return State.IDLE
+        disabled = send[0].get_attribute("disabled") is not None or send[0].get_attribute("aria-disabled") == "true"
+        return State.UPLOADING if disabled else State.TYPING
+
+    def get_last_response(self: Any, get_markdown: bool = False, remove_watermark: bool = False) -> Any:
+        from hermex.models import AssistantMessage
+
+        sections = self.driver.find_elements(By.CSS_SELECTOR, '[data-test-id="model-response"]')
+        if not sections:
+            return legacy_get_last_response(self, get_markdown=get_markdown, remove_watermark=remove_watermark)
+        # The reply body sits in [data-model-response-turn-id]; its sibling toolbar
+        # (thumbs/copy icons) would otherwise leak "thumb_up content_copy" into the text.
+        last = sections[-1]
+        bodies = last.find_elements(By.CSS_SELECTOR, "[data-model-response-turn-id]")
+        text = ((bodies[0] if bodies else last).get_attribute("innerText") or "").strip()
+        if not text:
+            raise RuntimeError("Response contained neither text nor image.")
+        return AssistantMessage(text=text, image=None)
+
+    Gemini.wait_for_page_load = wait_for_page_load
+    Gemini.get_state = get_state
+    Gemini.get_last_response = get_last_response
+    Gemini._ui_compat_installed = True
 
 
 def _read_request() -> dict[str, Any]:
@@ -525,7 +607,7 @@ def _gemini_send_message(
 
     _dismiss_gemini_overlays(gemini)
     wait = WebDriverWait(gemini.driver, 25)
-    input_box = wait.until(EC.presence_of_element_located((By.TAG_NAME, "rich-textarea")))
+    input_box = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, _COMPOSER_CSS)))
     gemini.driver.execute_script(
         "arguments[0].scrollIntoView({block:'center', inline:'nearest'});", input_box
     )
@@ -533,7 +615,7 @@ def _gemini_send_message(
     _dismiss_gemini_overlays(gemini)
     if attachments:
         _upload_attachments(gemini, attachments)
-    input_p = input_box.find_element(By.TAG_NAME, "p")
+    input_p = _composer_input(input_box)
     try:
         gemini.driver.execute_script("arguments[0].focus();", input_p)
     except Exception:
@@ -591,7 +673,7 @@ def _count_model_responses(gemini: Any) -> int:
     from selenium.webdriver.common.by import By
 
     try:
-        return len(gemini.driver.find_elements(By.TAG_NAME, "model-response"))
+        return len(gemini.driver.find_elements(By.CSS_SELECTOR, _RESPONSE_CSS))
     except Exception:
         return 0
 
@@ -778,9 +860,7 @@ def _wait_generation_started(gemini: Any, timeout: float = 15) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            if gemini.driver.find_elements(
-                By.CSS_SELECTOR, '[data-node-type="input-area"] [aria-label="Stop response"]'
-            ):
+            if gemini.driver.find_elements(By.CSS_SELECTOR, _STOP_CSS):
                 return True
         except Exception:
             pass
@@ -1056,7 +1136,7 @@ def _describe_page(gemini: Any) -> str:
     except Exception as e:
         parts.append(f"state=ERROR {type(e).__name__}")
     try:
-        resps = gemini.driver.find_elements(By.TAG_NAME, "model-response")
+        resps = gemini.driver.find_elements(By.CSS_SELECTOR, _RESPONSE_CSS)
         reply = " ".join((resps[-1].text if resps else "").split())
         parts.append(f"replies={len(resps)} last={reply[:120]!r}")
     except Exception:
@@ -1141,6 +1221,7 @@ def _isolate_chromedriver(data_dir: str | None = None) -> str | None:
 def _open_gemini_browser(headless: bool, *, after_cleanup: bool = False) -> Any:
     from hermex import Gemini
 
+    _install_gemini_ui_compat()
     driver_dir = _isolate_chromedriver()
     if driver_dir:
         _log(f"[hermex] ChromeDriver for this profile: {driver_dir}")
@@ -1158,6 +1239,7 @@ def _open_gemini_browser(headless: bool, *, after_cleanup: bool = False) -> Any:
             # is the usual cause of 'cannot connect to chrome' on launch.
             if after_cleanup or attempt > 1:
                 _cleanup_stale_chrome()
+            gemini = None
             try:
                 profile = _chrome_profile_dir()
                 _log(
@@ -1176,9 +1258,19 @@ def _open_gemini_browser(headless: bool, *, after_cleanup: bool = False) -> Any:
                 _warm_up_gemini(gemini)
                 return gemini
             except Exception as e:
-                last_err = e
-                if not _should_reopen_browser(e):
+                if gemini is not None and _is_selenium_timeout(e):
+                    # open_url() found no chat input in time. Its bare "Message: " named
+                    # nothing (2026-12-05: a new Gemini page failed every launch for
+                    # days); say what the page shows, and relaunch like any dead browser.
+                    e = RuntimeError(
+                        f"Gemini page loaded without a chat input — {_describe_page(gemini)}"
+                    )
+                    _close_gemini_browser(gemini)
+                    last_err = e
+                elif not _should_reopen_browser(e):
                     raise
+                else:
+                    last_err = e
                 _log(f"[hermex] Browser launch failed (headless={mode}, attempt {attempt}): {e}")
                 if mode is headless and len(modes) > 1:
                     _log("[hermex] Retrying with visible Chrome (HERMEX_HEADLESS_FALLBACK)")
@@ -1229,6 +1321,9 @@ def _start_fresh_gemini_chat(gemini: Any) -> None:
     _try_stop_generation(gemini)
     opened = False
     for selector in (
+        # Lexical page: its chat region is ALSO labelled "New chat" and clicking that
+        # does nothing, so the follow-up would land in the previous conversation.
+        '[data-test-id="new-chat-button"]',
         '[aria-label="New chat"]',
         'button[aria-label="New chat"]',
         'a[href="/app"]',
@@ -1305,10 +1400,7 @@ def _try_stop_generation(gemini: Any) -> None:
 
         if gemini.get_state() != State.GENERATING:
             return
-        btn = gemini.driver.find_element(
-            By.CSS_SELECTOR,
-            '[data-node-type="input-area"] [aria-label="Stop response"]',
-        )
+        btn = gemini.driver.find_element(By.CSS_SELECTOR, _STOP_CSS)
         btn.click()
         time.sleep(3)
         _log("[hermex] Clicked Stop response (stuck generation)")
@@ -1369,7 +1461,7 @@ def _wait_idle_or_stall(
         if state == State.IDLE:
             return
         try:
-            resps = gemini.driver.find_elements(By.TAG_NAME, "model-response")
+            resps = gemini.driver.find_elements(By.CSS_SELECTOR, _RESPONSE_CSS)
             cur_len = len(resps[-1].text) if resps else 0
         except Exception:
             cur_len = last_len

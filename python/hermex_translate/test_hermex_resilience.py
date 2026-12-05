@@ -467,6 +467,8 @@ class _Input:
 
 
 class _Box:
+    tag_name = "rich-textarea"  # the legacy page's composer
+
     def __init__(self, p: _Input) -> None:
         self.p = p
 

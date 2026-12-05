@@ -291,9 +291,17 @@ async function ensureTable(): Promise<void> {
       kind text not null check (kind in ('ui', 'text')),
       source text not null,
       translation text not null,
-      updated_at timestamptz not null default now(),
-      primary key (locale, kind, source)
+      updated_at timestamptz not null default now()
     )`);
+  // Keyed on md5(source), not source: a btree entry is capped at ~2.7KB, and long-phase
+  // sources (acharya bios, grantha introductions) exceed it — "index row size 4056
+  // exceeds btree version 4 maximum 2704 for index site_translations_pkey" (2026-12-05).
+  // The old primary key is dropped only after this index exists, so a table created
+  // before this change is migrated in place without ever losing uniqueness.
+  await pool.query(
+    "create unique index if not exists site_translations_source_key on site_translations (locale, kind, md5(source))",
+  );
+  await pool.query("alter table site_translations drop constraint if exists site_translations_pkey");
 }
 
 async function readDicts(langs: string[]): Promise<Map<string, SiteDict>> {
@@ -310,7 +318,7 @@ async function writeRows(lang: string, rows: Row[]): Promise<void> {
     await pool.query(
       `insert into site_translations (locale, kind, source, translation)
        select $1, k, s, t from unnest($2::text[], $3::text[], $4::text[]) as u(k, s, t)
-       on conflict (locale, kind, source) do update set translation = excluded.translation, updated_at = now()`,
+       on conflict (locale, kind, md5(source)) do update set translation = excluded.translation, updated_at = now()`,
       [lang, slice.map((r) => r.kind), slice.map((r) => r.source), slice.map((r) => r.translation)],
     );
   }
